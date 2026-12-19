@@ -2,6 +2,7 @@
 // from ~/.local/share/bg3le/plugins instead of LD_PRELOAD, and its tuning is exposed as settings.
 #include <dlfcn.h>
 #include <sys/types.h>
+#include <sys/stat.h>
 #include <stdatomic.h>
 #include <math.h>
 #include <time.h>
@@ -13,7 +14,7 @@
 #include "offsets.h"
 
 
-#define VERSION "1.2"
+#define VERSION "1.3"
 #define PLUGIN_NAME "LinuxNativeCameraTweaks"
 //Tested Game build:
 	//4.1.1.7398727
@@ -40,7 +41,9 @@ static float g_zoom_smoothing = 10.f;
 static float g_controller_roll_speed = 2.f;
 static int g_controller_deadzone = 4000;
 
-static uint64_t g_game_build;
+// The camera fields, as the matched movss stores address them.
+static long g_zoom_offset;
+static long g_roll_offset;
 
 static float* g_zoom;
 static float* g_roll;
@@ -67,13 +70,6 @@ static atomic_llong g_camera_updated_ms;
 typedef uint64_t (*UpdateCamera_t)(void*, void*, void*, void**);
 static UpdateCamera_t O_UpdateCamera;
 
-typedef uint8_t undefined8[8];
-typedef void (*SaveToInputConfigFile_4117209685_t)(undefined8, undefined8, undefined8, undefined8, undefined8, undefined8,
-		undefined8, undefined8, long*, long*, mbstate_t, uint*, mbstate_t, undefined8);
-static SaveToInputConfigFile_4117209685_t O_SaveToInputConfigFile_4117209685;
-typedef void (*SaveToInputConfigFile_4117398727_t)(undefined8, long, undefined8);
-static SaveToInputConfigFile_4117398727_t O_SaveToInputConfigFile_4117398727;
-
 
 static void LoadRotateBinding(void)
 {
@@ -88,19 +84,6 @@ static void LoadRotateBinding(void)
 	}
 	g_binds[0] = &g_default_rotate;
 	g_host->log(g_self, "CameraToggleMouseRotate isn't rebound; rotating with the middle mouse button");
-}
-
-void H_SaveToInputConfigFile_4117398727_CallSite(undefined8 p1, long p2, undefined8 p3)
-{
-	O_SaveToInputConfigFile_4117398727(p1, p2, p3);
-	LoadRotateBinding();
-}
-
-void H_SaveToInputConfigFile_4117209685_CallSite(undefined8 p1, undefined8 p2, undefined8 p3, undefined8 p4, undefined8 p5, undefined8 p6,
-		undefined8 p7, undefined8 p8, long* p9, long* p10, mbstate_t p11, uint* p12, mbstate_t p13, undefined8 p14)
-{
-	O_SaveToInputConfigFile_4117209685(p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12, p13, p14);
-	LoadRotateBinding();
 }
 
 static int Deadzoned(int value)
@@ -146,7 +129,7 @@ static void UpdateZoom(void* camera, float delta)
 
 static void ApplyCameraInput(void* camera)
 {
-	g_zoom = (float*)((uint8_t*)camera + 0x58);
+	g_zoom = (float*)((uint8_t*)camera + g_zoom_offset);
 	const float zoom_sign = g_invert_zoom ? -1.f : 1.f;
 	int right_stick_button_down = atomic_load(&g_controller_right_stick_button_down);
 	int right_stick_axis_motion_y = atomic_load(&g_controller_right_stick_axis_motion_y);
@@ -162,7 +145,7 @@ static void ApplyCameraInput(void* camera)
 	if (!atomic_load(&g_roll_keydown) && !right_stick_axis_motion_y)
 		return;
 
-	g_roll = (float*)((uint8_t*)camera + 0x164);
+	g_roll = (float*)((uint8_t*)camera + g_roll_offset);
 	float roll = *g_roll;
 	const float roll_sign = g_invert_roll ? -1.f : 1.f;
 
@@ -194,6 +177,32 @@ static long long NowMs(void)
 	return (long long)now.tv_sec * 1000 + now.tv_nsec / 1000000;
 }
 
+// The game rewrites inputconfig_p1.json when a binding changes; re-read it when its time or size does.
+static struct stat g_input_config_seen;
+
+static int InputConfigChanged(void)
+{
+	char path[1024];
+	struct stat st;
+	if (!ExpandHomePath(INPUT_CONFIG, path, sizeof(path)) || stat(path, &st) != 0)
+		return 0;
+	int changed = st.st_mtim.tv_sec != g_input_config_seen.st_mtim.tv_sec
+		|| st.st_mtim.tv_nsec != g_input_config_seen.st_mtim.tv_nsec || st.st_size != g_input_config_seen.st_size;
+	g_input_config_seen = st;
+	return changed;
+}
+
+static void ReloadBindingsIfChanged(void)
+{
+	static long long last_check;
+	long long now = NowMs();
+	if (now - last_check < 500)
+		return;
+	last_check = now;
+	if (InputConfigChanged())
+		LoadRotateBinding();
+}
+
 // The game's per-frame camera update. Upstream hooked an angle call in it that only the collision check makes,
 // which is skipped on other characters' turns: the pitch froze there.
 static uint64_t H_UpdateCamera_CallSite(void* p1, void* p2, void* p3, void** camera)
@@ -216,19 +225,45 @@ static void SyncRelativeMouse(void)
 	g_relative = want;
 }
 
-// Turns the game's `movss [field], xmm` store of its smoothed pitch/zoom into a load of the same field.
+// The displacement of a `movss [base+disp], xmm` store whose 0x11 opcode is at movss[op]; 0 if it isn't one.
+static int StoreDisplacement(const uint8_t* movss, int op, long* disp)
+{
+	uint8_t modrm = movss[op + 1];
+	int mod = modrm >> 6, rm = modrm & 7, at = op + 2;
+	if (mod == 3 || (mod == 0 && rm == 5))
+		return 0;  // a register, or RIP-relative: not a field of the camera
+	if (rm == 4)
+	{
+		if (mod == 0 && (movss[at] & 7) == 5)
+			return 0;  // SIB with no base register
+		at++;
+	}
+	if (mod == 1)
+		*disp = (int8_t)movss[at];
+	else if (mod == 2)
+		*disp = (int32_t)((uint32_t)movss[at] | (uint32_t)movss[at + 1] << 8
+			| (uint32_t)movss[at + 2] << 16 | (uint32_t)movss[at + 3] << 24);
+	else
+		*disp = 0;
+	return 1;
+}
+
+// Turns the game's `movss [field], xmm` store of its smoothed pitch/zoom into a load of the same field, and gives
+// that field's offset: what the plugin writes has to be what the store wrote, so it is read, not assumed.
 // NOPing it (upstream) left the game drawing with its smoothed value, a frame-time-dependent step off ours: shake.
-static uint8_t StoreToLoad(uint8_t* movss, const char* what)
+static uint8_t StoreToLoad(uint8_t* movss, const char* what, long expected, long* offset)
 {
 	int op = -1;
 	for (int i = 1; i < 3; i++)
 		if (movss[0] == 0xF3 && movss[i] == 0x0F && movss[i + 1] == 0x11)
 			op = i + 1;
-	if (op < 0)
+	if (op < 0 || !StoreDisplacement(movss, op, offset))
 	{
-		g_host->warn(g_self, "PatchUpdateCamera(): %s isn't a movss store", what);
+		g_host->warn(g_self, "PatchUpdateCamera(): %s isn't a movss store to a field", what);
 		return 0;
 	}
+	if (*offset != expected)
+		g_host->log(g_self, "%s: the field moved from %#lx to %#lx; following it", what, expected, *offset);
 
 	long page_size = sysconf(_SC_PAGESIZE);
 	uint64_t page_start = (uint64_t)(movss + op) & ~(page_size - 1);
@@ -244,8 +279,8 @@ static uint8_t StoreToLoad(uint8_t* movss, const char* what)
 
 uint8_t PatchUpdateCamera()
 {
-	return StoreToLoad((uint8_t*)GetAddresses()->roll_movss, "roll movss")
-		&& StoreToLoad((uint8_t*)GetAddresses()->zoom_movss, "zoom movss");
+	return StoreToLoad((uint8_t*)GetAddresses()->roll_movss, "roll movss", 0x164, &g_roll_offset)
+		&& StoreToLoad((uint8_t*)GetAddresses()->zoom_movss, "zoom movss", 0x58, &g_zoom_offset);
 }
 
 uint8_t SetupCallSitesTrampoline()
@@ -267,56 +302,7 @@ uint8_t SetupCallSitesTrampoline()
 		return 0;
 	}
 
-	callsite = (void*)GetAddresses()->SaveToInputConfigFile_CallSite;
-	trampoline = AllocNear(callsite, page_size);
-	if (!trampoline)
-	{
-		g_host->warn(g_self, "SetupCallSitesTrampoline(): AllocNear() failed for SaveToInputConfigFile()");
-		return 0;
-	}
-
-	void* hook = g_game_build == 4117209685
-		? (void*)H_SaveToInputConfigFile_4117209685_CallSite
-		: (void*)H_SaveToInputConfigFile_4117398727_CallSite;
-	if (!PatchCallSite(callsite, trampoline, hook))
-	{
-		g_host->warn(g_self, "SetupCallSitesTrampoline(): PatchCallSite() failed for SaveToInputConfigFile()");
-		munmap(trampoline, page_size);
-		return 0;
-	}
-
 	return 1;
-}
-
-uint64_t FNV1a_Hash(const uint8_t* data, size_t len)
-{
-    uint64_t hash = 0xcbf29ce484222325ULL;
-    for (size_t i = 0; i < len; i++)
-    {
-        hash ^= data[i];
-        hash *= 0x100000001b3ULL;
-    }
-    return hash;
-}
-
-uint64_t GetBuild()
-{
-	size_t size;
-	uint8_t* file = MapSelfExe(&size);
-	if (!file)
-		return 0;
-    uint64_t hash = FNV1a_Hash(file, size);
-    g_host->log(g_self, "binary FNV1a hash: %#lx (size: %zu)", hash, size);
-    munmap(file, size);
-	switch (hash)
-	{
-		case 0x59b4428151c778e5:
-			return 4117209685;
-		case 0x142d91e7bfe067cb:
-			return 4117398727;
-		default:
-			return 0;
-	}
 }
 
 static void TrackRollBinding(int is_mouse, int code, int down)
@@ -448,6 +434,7 @@ static int HandleEvent(SDL_Event* event)
 static int OnEvent(void* user, SDL_Event* event)
 {
 	(void)user;
+	ReloadBindingsIfChanged();
 	int consumed = HandleEvent(event);
 	SyncRelativeMouse();
 	return consumed;
@@ -487,29 +474,24 @@ int bg3le_plugin_init(const bg3le_host* host, bg3le_plugin* self)
 	}
 
 	RegisterSettings();
+	InputConfigChanged();
 	LoadRotateBinding();
-	g_game_build = GetBuild();
 
 	struct Sigs* sigs = GetSigs();
 	struct Addresses* addresses = GetAddresses();
 	addresses->CalculateCameraAngle_CallSite = PatternScanSection(sigs->CalculateCameraAngle_Callsite, ".text") + 39;
 	addresses->UpdateCamera_CallSite = PatternScanSection(sigs->UpdateCamera_CallSite, ".text") + 18;
-	addresses->SaveToInputConfigFile_CallSite = PatternScanSection(sigs->SaveToInputConfigFile_CallSite, ".text");
 	addresses->roll_movss = PatternScanSection(sigs->roll_movss, ".text");
 	addresses->zoom_movss = PatternScanSection(sigs->zoom_movss, ".text");
 	if (addresses->CalculateCameraAngle_CallSite == 39 || addresses->UpdateCamera_CallSite == 18
-			|| !addresses->SaveToInputConfigFile_CallSite || !addresses->roll_movss || !addresses->zoom_movss)
+			|| !addresses->roll_movss || !addresses->zoom_movss)
 	{
 		host->warn(self, "pattern scan failed; a game update broke the patterns");
 		return 3;
 	}
 
 	O_UpdateCamera = ResolveCallTarget((void*)addresses->UpdateCamera_CallSite);
-	if (g_game_build == 4117209685)
-		O_SaveToInputConfigFile_4117209685 = ResolveCallTarget((void*)addresses->SaveToInputConfigFile_CallSite);
-	else
-		O_SaveToInputConfigFile_4117398727 = ResolveCallTarget((void*)addresses->SaveToInputConfigFile_CallSite);
-	if (!O_UpdateCamera || !(O_SaveToInputConfigFile_4117209685 || O_SaveToInputConfigFile_4117398727))
+	if (!O_UpdateCamera)
 	{
 		host->warn(self, "a patched call site isn't a call");
 		return 4;

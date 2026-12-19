@@ -23,7 +23,10 @@ Mod Configuration Menu.
 - Tilting works on every turn, not only your own, and a turn change or dialog in the middle of a tilt no longer
   leaves the cursor hidden. Upstream applied the tilt at a point the game only reaches on the player's turn, and
   showed the cursor again only from there.
-- Works on game build 4.76.31.656.
+- The camera fields it writes are read from the instructions it patches, so a game update that moves them is
+  followed rather than written over. A rebound rotate key is picked up when `inputconfig_p1.json` changes, without
+  hooking the game's settings save.
+- Works on game build 4.76.31.656. Every pattern also matches 4.1.1.7854485 exactly once (checked statically).
 
 ## Install
 

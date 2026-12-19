@@ -2,6 +2,14 @@
 
 ## Linux Native Camera Tweaks - bg3le Plugin
 
+### 1.3 (unreleased)
+
+- The camera's pitch and zoom fields are read from the game instructions the plugin already patches, rather than
+  assumed. If an update moves them, the plugin follows instead of writing into the wrong part of the camera.
+- A rebound camera-rotate key takes effect within half a second of saving it, on every game build. The plugin no
+  longer hooks the game's settings save, whose arguments it had to guess on builds it didn't know, and no longer
+  hashes the whole game binary at start-up.
+
 ### 1.2 (2026-11-07)
 
 - The camera tilts on other characters' turns too. Before, only yaw worked there.
