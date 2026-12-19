@@ -2,7 +2,7 @@
 
 ## Linux Native Camera Tweaks - bg3le Plugin
 
-### 1.3 (unreleased)
+### 1.3 (2026-12-18)
 
 - The camera's pitch and zoom fields are read from the game instructions the plugin already patches, rather than
   assumed. If an update moves them, the plugin follows instead of writing into the wrong part of the camera.
